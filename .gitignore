@@ -174,4 +174,3 @@ dotnet/runfile*/**
 
 # Ignore credentials
 .ghcr_creds
-.build_version

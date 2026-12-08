@@ -1,34 +1,65 @@
-#From: https://github.com/linuxserver/docker-lidarr/blob/master/Dockerfile
+# Builds the fork from source. VERSION and ASSEMBLY_VERSION are computed by
+# docker-publish.sh from git; see that script for the format.
+ARG VERSION=0.0.0.0-hal.0.gunknown
+ARG ASSEMBLY_VERSION=0.0.0.0
+
+FROM docker.io/library/node:20-alpine AS frontend
+WORKDIR /build
+COPY package.json yarn.lock .yarnrc tsconfig.json ./
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
+    yarn install --frozen-lockfile
+COPY frontend ./frontend
+RUN yarn build --env production
+
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS backend
+ARG VERSION
+ARG ASSEMBLY_VERSION
+WORKDIR /build
+COPY global.json ./
+COPY Logo ./Logo
+COPY src ./src
+# Lidarr.Mono is loaded by name at runtime, not referenced, so it is published separately.
+RUN --mount=type=cache,target=/root/.nuget/packages \
+    for project in src/NzbDrone.Console/Lidarr.Console.csproj src/NzbDrone.Mono/Lidarr.Mono.csproj; do \
+      dotnet publish "$project" \
+        -c Release \
+        -f net8.0 \
+        -r linux-musl-x64 \
+        --self-contained false \
+        -p:Platform=Posix \
+        -p:EnableAnalyzers=false \
+        -p:Version="$VERSION" \
+        -p:InformationalVersion="$VERSION" \
+        -p:AssemblyVersion="$ASSEMBLY_VERSION" \
+        -p:FileVersion="$ASSEMBLY_VERSION" \
+        -o /out || exit 1; \
+    done
+
+# Runtime layout mirrors https://github.com/linuxserver/docker-lidarr
 FROM ghcr.io/linuxserver/baseimage-alpine:3.23
+ARG VERSION
 
 LABEL org.opencontainers.image.source=https://github.com/halsafar/Lidarr
 LABEL org.opencontainers.image.description="Lidarr Halsafar"
+LABEL org.opencontainers.image.version="$VERSION"
 
-RUN \
-  echo "**** install packages ****" && \
-  apk add -U --upgrade --no-cache \
+RUN apk add -U --upgrade --no-cache \
     chromaprint \
     icu-libs \
     sqlite-libs \
     xmlstarlet \
     aspnetcore8-runtime
 
-# Install our local published build and tag
-RUN mkdir -p /app/lidarr/bin
-COPY ./_output/net8.0/linux-musl-x64/ /app/lidarr/bin/
-COPY ./_output/UI /app/lidarr/bin/UI/
+COPY --from=backend /out /app/lidarr/bin/
+COPY --from=frontend /build/_output/UI /app/lidarr/bin/UI/
 
-RUN echo -e "UpdateMethod=docker\nBranch=qol-hal\nPackageVersion=$(date +%Y.%m.%d)\nPackageAuthor=Halsafar" > /app/lidarr/package_info
+RUN printf 'UpdateMethod=docker\nBranch=qol-hal\nPackageVersion=%s\nPackageAuthor=Halsafar\n' "$VERSION" \
+    > /app/lidarr/package_info
 
-# Start on boot
-RUN mkdir -p /etc/services.d/lidarr
-RUN printf "#!/usr/bin/with-contenv bash\n\
-echo \"Starting Lidarr-Halsafar...\"\n\
-sleep 2\n\
-cd /app/lidarr/bin\n\
-s6-setuidgid abc /app/lidarr/bin/Lidarr -nobrowser -data=/config" \
-> /etc/services.d/lidarr/run && \
-  chmod +x /etc/services.d/lidarr/run
+RUN mkdir -p /etc/services.d/lidarr && \
+    printf '#!/usr/bin/with-contenv bash\necho "Starting Lidarr-Halsafar..."\nsleep 2\ncd /app/lidarr/bin\ns6-setuidgid abc /app/lidarr/bin/Lidarr -nobrowser -data=/config\n' \
+      > /etc/services.d/lidarr/run && \
+    chmod +x /etc/services.d/lidarr/run
 
 EXPOSE 8686
 VOLUME /config
